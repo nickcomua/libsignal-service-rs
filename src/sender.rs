@@ -1137,7 +1137,6 @@ where
         timestamp: u64,
         send_message_results: impl IntoIterator<Item = &'a SendMessageResult>,
     ) -> Option<ContentBody> {
-        use sync_message::sent::UnidentifiedDeliveryStatus;
         let (message, edit_message) = match content_body {
             ContentBody::DataMessage(m) => (Some(m), None),
             ContentBody::EditMessage(m) => (None, Some(m)),
@@ -1146,29 +1145,16 @@ where
                 return None;
             },
         };
-        let unidentified_status: Vec<UnidentifiedDeliveryStatus> =
+        let unidentified_status =
             send_message_results
                 .into_iter()
                 .filter_map(|result| result.as_ref().ok())
                 .map(|sent| {
-                    let SentMessage {
-                        recipient,
-                        unidentified,
-                        used_identity_key,
-                        ..
-                    } = sent;
-                    UnidentifiedDeliveryStatus {
-                        destination_service_id: Some(
-                            recipient.service_id_string(),
-                        ),
-                        destination_service_id_binary: Some(
-                            recipient.service_id_binary(),
-                        ),
-                        unidentified: Some(*unidentified),
-                        destination_pni_identity_key: Some(
-                            used_identity_key.serialize().into(),
-                        ),
-                    }
+                    delivery_status(
+                        &sent.recipient,
+                        sent.unidentified,
+                        &sent.used_identity_key,
+                    )
                 })
                 .collect();
         Some(ContentBody::SynchronizeMessage(SyncMessage {
@@ -1190,5 +1176,56 @@ where
             })),
             ..SyncMessage::with_padding(&mut rng())
         }))
+    }
+}
+
+/// How a message went to one recipient, for the account's other devices.
+///
+/// The identity key is only for PNI recipients. Signal for Android reads the
+/// binary service id beside it as a PNI, whatever its kind, and creates a
+/// contact with the ACI as its PNI.
+fn delivery_status(
+    recipient: &ServiceId,
+    unidentified: bool,
+    identity_key: &IdentityKey,
+) -> sync_message::sent::UnidentifiedDeliveryStatus {
+    sync_message::sent::UnidentifiedDeliveryStatus {
+        destination_service_id: Some(recipient.service_id_string()),
+        destination_service_id_binary: Some(recipient.service_id_binary()),
+        unidentified: Some(unidentified),
+        destination_pni_identity_key: matches!(recipient, ServiceId::Pni(_))
+            .then(|| identity_key.serialize().into()),
+    }
+}
+
+#[cfg(test)]
+mod delivery_status_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_pni_recipient_has_its_identity_key_in_the_transcript() {
+        let id = uuid::Uuid::from_u128(7);
+        let pair = IdentityKeyPair::generate(&mut rng());
+        let key = pair.identity_key();
+
+        let aci = ServiceId::from(Aci::from(id));
+        let status = delivery_status(&aci, true, key);
+        assert_eq!(status.destination_pni_identity_key, None);
+        assert_eq!(
+            status.destination_service_id_binary,
+            Some(aci.service_id_binary())
+        );
+        assert_eq!(status.unidentified, Some(true));
+
+        let pni = ServiceId::from(Pni::from(id));
+        let status = delivery_status(&pni, false, key);
+        assert_eq!(
+            status.destination_pni_identity_key,
+            Some(key.serialize().into())
+        );
+        assert_eq!(
+            status.destination_service_id_binary,
+            Some(pni.service_id_binary())
+        );
     }
 }
