@@ -1,7 +1,7 @@
 use std::{collections::HashSet, time::SystemTime};
 
 use chrono::prelude::*;
-use libsignal_core::{curve::CurveError, InvalidDeviceId};
+use libsignal_core::{curve::CurveError, InvalidDeviceId, E164};
 use libsignal_protocol::{
     process_prekey_bundle, Aci, DeviceId, IdentityKey, IdentityKeyPair, Pni,
     ProtocolStore, SenderCertificate, SenderKeyStore, ServiceId,
@@ -372,14 +372,13 @@ where
         // only send a sync message when sending to self and skip the rest of the process
         if message_to_self && is_multi_device && !sync_message {
             debug!("sending note to self");
-            if let Some(sync_message) = self
-                .create_multi_device_sent_transcript_content(
-                    Some(recipient),
-                    content_body,
-                    timestamp,
-                    None,
-                )
-            {
+            if let Some(sync_message) = sent_transcript(
+                Some(recipient),
+                None,
+                content_body,
+                timestamp,
+                None,
+            ) {
                 return self
                     .try_send_message(
                         *recipient,
@@ -397,6 +396,15 @@ where
                 );
             }
         }
+
+        let include_pni_signature = include_pni_signature
+            || (self.pni_identity.is_some()
+                && wants_pni_signature(
+                    &self.protocol_store,
+                    recipient,
+                    &content_body,
+                )
+                .await?);
 
         // sync messages are never sent as unidentified (reasons unclear), see: https://github.com/signalapp/Signal-Android/blob/main/libsignal-service/src/main/java/org/whispersystems/signalservice/api/SignalServiceMessageSender.java#L779
         if sync_message {
@@ -426,8 +434,19 @@ where
             } else {
                 // Only some ContentBody types are syncable to self,
                 // not getting a content body to sync is not an error.
-                self.create_multi_device_sent_transcript_content(
+                // The message is out already: rather a copy without the
+                // number than none.
+                let number = self
+                    .protocol_store
+                    .phone_number(recipient)
+                    .await
+                    .unwrap_or_else(|error| {
+                        warn!(%error, "phone number not read");
+                        None
+                    });
+                sent_transcript(
                     Some(recipient),
+                    number,
                     content_body,
                     timestamp,
                     Some(&result),
@@ -498,14 +517,13 @@ where
 
         // we only need to send a synchronization message once
         if needs_sync_in_results || self.is_multi_device().await {
-            if let Some(sync_message) = self
-                .create_multi_device_sent_transcript_content(
-                    None,
-                    content_body.clone(),
-                    timestamp,
-                    &results,
-                )
-            {
+            if let Some(sync_message) = sent_transcript(
+                None,
+                None,
+                content_body.clone(),
+                timestamp,
+                &results,
+            ) {
                 // Note: the result of sending a sync message is not included in results
                 // See Signal Android `SignalServiceMessageSender.java:2817`
                 if let Err(error) = self
@@ -1129,54 +1147,72 @@ where
 
         Ok(message)
     }
+}
 
-    fn create_multi_device_sent_transcript_content<'a>(
-        &mut self,
-        recipient: Option<&ServiceId>,
-        content_body: ContentBody,
-        timestamp: u64,
-        send_message_results: impl IntoIterator<Item = &'a SendMessageResult>,
-    ) -> Option<ContentBody> {
-        let (message, edit_message) = match content_body {
-            ContentBody::DataMessage(m) => (Some(m), None),
-            ContentBody::EditMessage(m) => (None, Some(m)),
-            content_body => {
-                tracing::trace!(?content_body, "not syncing to self");
-                return None;
-            },
-        };
-        let unidentified_status =
-            send_message_results
-                .into_iter()
-                .filter_map(|result| result.as_ref().ok())
-                .map(|sent| {
-                    delivery_status(
-                        &sent.recipient,
-                        sent.unidentified,
-                        &sent.used_identity_key,
-                    )
-                })
-                .collect();
-        Some(ContentBody::SynchronizeMessage(SyncMessage {
-            content: Some(sync_message::Content::Sent(sync_message::Sent {
-                destination_service_id: recipient
-                    .map(ServiceId::service_id_string),
-                destination_service_id_binary: recipient
-                    .map(ServiceId::service_id_binary),
-                destination_e164: None,
-                expiration_start_timestamp: message
-                    .as_ref()
-                    .and_then(|m| m.expire_timer)
-                    .map(|_| timestamp),
-                message,
-                edit_message,
-                timestamp: Some(timestamp),
-                unidentified_status,
-                ..Default::default()
-            })),
-            ..SyncMessage::with_padding(&mut rng())
-        }))
-    }
+/// Whether a content is to carry a PNI signature: one of those the official
+/// clients put it in, to someone the store names.
+async fn wants_pni_signature(
+    store: &impl SessionStoreExt,
+    recipient: &ServiceId,
+    content: &ContentBody,
+) -> Result<bool, SignalProtocolError> {
+    let carries = matches!(
+        content,
+        ContentBody::DataMessage(_)
+            | ContentBody::EditMessage(_)
+            | ContentBody::ReceiptMessage(_)
+    );
+    Ok(carries && store.needs_pni_signature(recipient).await?)
+}
+
+/// The copy of a sent message for the account's other devices.
+///
+/// `number` is the recipient's phone number, where it is known.
+fn sent_transcript<'a>(
+    recipient: Option<&ServiceId>,
+    number: Option<E164>,
+    content_body: ContentBody,
+    timestamp: u64,
+    send_message_results: impl IntoIterator<Item = &'a SendMessageResult>,
+) -> Option<ContentBody> {
+    let (message, edit_message) = match content_body {
+        ContentBody::DataMessage(m) => (Some(m), None),
+        ContentBody::EditMessage(m) => (None, Some(m)),
+        content_body => {
+            tracing::trace!(?content_body, "not syncing to self");
+            return None;
+        },
+    };
+    let unidentified_status = send_message_results
+        .into_iter()
+        .filter_map(|result| result.as_ref().ok())
+        .map(|sent| {
+            delivery_status(
+                &sent.recipient,
+                sent.unidentified,
+                &sent.used_identity_key,
+            )
+        })
+        .collect();
+    Some(ContentBody::SynchronizeMessage(SyncMessage {
+        content: Some(sync_message::Content::Sent(sync_message::Sent {
+            destination_service_id: recipient
+                .map(ServiceId::service_id_string),
+            destination_service_id_binary: recipient
+                .map(ServiceId::service_id_binary),
+            destination_e164: number.map(|number| number.to_string()),
+            expiration_start_timestamp: message
+                .as_ref()
+                .and_then(|m| m.expire_timer)
+                .map(|_| timestamp),
+            message,
+            edit_message,
+            timestamp: Some(timestamp),
+            unidentified_status,
+            ..Default::default()
+        })),
+        ..SyncMessage::with_padding(&mut rng())
+    }))
 }
 
 /// How a message went to one recipient, for the account's other devices.
@@ -1227,5 +1263,148 @@ mod delivery_status_tests {
             status.destination_service_id_binary,
             Some(pni.service_id_binary())
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use async_trait::async_trait;
+    use libsignal_core::{Aci, Pni};
+    use libsignal_protocol::{ProtocolAddress, SessionRecord, SessionStore};
+
+    use super::*;
+    use crate::proto::{
+        DataMessage, EditMessage, ReceiptMessage, TypingMessage,
+    };
+
+    fn stranger() -> (ServiceId, E164) {
+        let number = "+15550100199".parse().expect("a number");
+        (Pni::from(Uuid::from_u128(7)).into(), number)
+    }
+
+    fn sent(content: Option<ContentBody>) -> sync_message::Sent {
+        let Some(ContentBody::SynchronizeMessage(SyncMessage {
+            content: Some(sync_message::Content::Sent(sent)),
+            ..
+        })) = content
+        else {
+            panic!("not a transcript");
+        };
+        sent
+    }
+
+    #[test]
+    fn a_transcript_names_the_number_it_is_given() {
+        let (pni, number) = stranger();
+        let key = *IdentityKeyPair::generate(&mut rng()).identity_key();
+        let result = Ok(SentMessage {
+            recipient: pni,
+            used_identity_key: key,
+            unidentified: false,
+            needs_sync: true,
+            devices: vec![],
+        });
+        for body in [
+            ContentBody::from(DataMessage::default()),
+            ContentBody::from(EditMessage::default()),
+        ] {
+            let sent = sent(sent_transcript(
+                Some(&pni),
+                Some(number),
+                body,
+                1,
+                Some(&result),
+            ));
+            assert_eq!(sent.destination_e164.as_deref(), Some("+15550100199"));
+            assert_eq!(
+                sent.destination_service_id,
+                Some(pni.service_id_string())
+            );
+            let [status] = &sent.unidentified_status[..] else {
+                panic!("one recipient");
+            };
+            assert_eq!(
+                status.destination_pni_identity_key.as_deref(),
+                Some(&key.serialize()[..])
+            );
+        }
+    }
+
+    #[test]
+    fn a_transcript_without_a_number_names_none() {
+        let aci = ServiceId::from(Aci::from(Uuid::from_u128(8)));
+        let body = ContentBody::from(DataMessage::default());
+        let sent = sent(sent_transcript(Some(&aci), None, body, 1, None));
+        assert_eq!(sent.destination_e164, None);
+    }
+
+    /// Names one recipient; the rest is not used.
+    struct Names(ServiceId);
+
+    #[async_trait(?Send)]
+    impl SessionStore for Names {
+        async fn load_session(
+            &self,
+            _: &ProtocolAddress,
+        ) -> Result<Option<SessionRecord>, SignalProtocolError> {
+            Ok(None)
+        }
+
+        async fn store_session(
+            &mut self,
+            _: &ProtocolAddress,
+            _: &SessionRecord,
+        ) -> Result<(), SignalProtocolError> {
+            Ok(())
+        }
+    }
+
+    #[async_trait(?Send)]
+    impl SessionStoreExt for Names {
+        async fn get_sub_device_sessions(
+            &self,
+            _: &ServiceId,
+        ) -> Result<Vec<DeviceId>, SignalProtocolError> {
+            Ok(vec![])
+        }
+
+        async fn delete_session(
+            &self,
+            _: &ProtocolAddress,
+        ) -> Result<(), SignalProtocolError> {
+            Ok(())
+        }
+
+        async fn delete_all_sessions(
+            &self,
+            _: &ServiceId,
+        ) -> Result<usize, SignalProtocolError> {
+            Ok(0)
+        }
+
+        async fn needs_pni_signature(
+            &self,
+            recipient: &ServiceId,
+        ) -> Result<bool, SignalProtocolError> {
+            Ok(*recipient == self.0)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pni_signature_goes_to_whom_the_store_names() {
+        let [ann, bob] =
+            [1, 2].map(|id| ServiceId::from(Aci::from(Uuid::from_u128(id))));
+        let store = Names(ann);
+        let wants = async |who: &ServiceId, content: ContentBody| {
+            wants_pni_signature(&store, who, &content)
+                .await
+                .expect("answered")
+        };
+        assert!(wants(&ann, DataMessage::default().into()).await);
+        assert!(wants(&ann, EditMessage::default().into()).await);
+        assert!(wants(&ann, ReceiptMessage::default().into()).await);
+        assert!(!wants(&ann, TypingMessage::default().into()).await);
+        assert!(!wants(&ann, SyncMessage::default().into()).await);
+        assert!(!wants(&bob, DataMessage::default().into()).await);
     }
 }

@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use libsignal_core::DeviceId;
+use libsignal_core::{DeviceId, E164};
 use libsignal_protocol::{
     ProtocolAddress, ServiceId, SessionStore, SignalProtocolError,
 };
@@ -49,6 +49,29 @@ pub trait SessionStoreExt: SessionStore {
         }
 
         Ok(count)
+    }
+
+    /// The phone number of a recipient, where it is known.
+    ///
+    /// It goes with the copy of a sent message to the account's other
+    /// devices, as in the official clients, so that they know whose PNI it
+    /// was sent to.
+    async fn phone_number(
+        &self,
+        _recipient: &ServiceId,
+    ) -> Result<Option<E164>, SignalProtocolError> {
+        Ok(None)
+    }
+
+    /// Whether a recipient wrote to this account's PNI and may not know yet
+    /// which ACI it belongs to.
+    ///
+    /// Messages, edits and receipts to them then carry a PNI signature.
+    async fn needs_pni_signature(
+        &self,
+        _recipient: &ServiceId,
+    ) -> Result<bool, SignalProtocolError> {
+        Ok(false)
     }
 
     async fn compute_safety_number(
